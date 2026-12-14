@@ -74,8 +74,8 @@ async function httpGet(path, extra = {}) {
   return res.text();
 }
 
-async function getJSON(path, extra = {}) {
-  const { res } = await mirrorFetch(path, { Accept: "application/json,*/*", ...extra });
+async function getJSON(path, extra = {}, options = {}) {
+  const { res } = await mirrorFetch(path, { Accept: "application/json,*/*", ...extra }, options);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
@@ -142,14 +142,20 @@ async function findShow(media) {
 }
 
 function mapTrack(t, source) {
-  const label = t.label ?? "";
-  const langKey = label.toLowerCase().split(" ")[0];
-  return { url: t.file, label: label || "English", srclang: LANG_MAP[langKey] ?? "en", default: t.default ?? false, source };
+  const label = (t.label ?? "").trim();
+  const langKey = label.toLowerCase().split(/[\s(]/)[0];
+  return {
+    url: t.file,
+    label: label || "Unknown",
+    srclang: t.srclang || LANG_MAP[langKey] || "",
+    default: t.default ?? false,
+    source,
+  };
 }
 
-async function extractEmbedSource(embedUrl) {
+async function extractEmbedSource(embedUrl, signal) {
   try {
-    const res = await fetch(embedUrl, { headers: { "User-Agent": UA, Referer: `${DOMAINS[0]}/`, "Accept-Language": "en-US,en;q=0.9" } });
+    const res = await fetch(embedUrl, { headers: { "User-Agent": UA, Referer: `${DOMAINS[0]}/`, "Accept-Language": "en-US,en;q=0.9" }, signal });
     if (!res.ok) return null;
     const pageHtml = await res.text();
     const m = pageHtml.match(/data-id="([^"]*)"/);
@@ -158,7 +164,7 @@ async function extractEmbedSource(embedUrl) {
     // Extract the s parameter from the embed URL for getSources
     const sParam = new URL(embedUrl).searchParams.get('s');
     const srcUrl = `${origin}/stream/getSources?id=${fileId}&id=${fileId}${sParam ? '&s=' + encodeURIComponent(sParam) : ''}`;
-    const r2 = await fetch(srcUrl, { headers: { "User-Agent": UA, Referer: `${origin}/`, "X-Requested-With": "XMLHttpRequest" } });
+    const r2 = await fetch(srcUrl, { headers: { "User-Agent": UA, Referer: `${origin}/`, "X-Requested-With": "XMLHttpRequest" }, signal });
     if (!r2.ok) return null;
     return { fileId, data: await r2.json(), origin };
   } catch { return null; }
@@ -229,58 +235,82 @@ async function handleWatch(anilistId, audio, epNum, ctx = {}) {
     }
   }
   if (mapperData) for (const [sKey, sObj] of Object.entries(mapperData)) { if (sKey === "status") continue; const cleanName = sKey.replace(/[-_]+$/, "").trim(); if (sObj?.[audio]?.url) serverItems.push({ linkId: sObj[audio].url, name: cleanName }); }
-  const streams = [], subtitles = [], downloads = [];
-  const serverSeen = new Set(), subSeen = new Set(), dlSeen = new Set();
+  const dedupedServers = [];
+  const serverSeen = new Set();
   for (const item of serverItems) {
-    if (serverSeen.has(item.name)) continue; serverSeen.add(item.name);
-    const resolved = item.linkId.startsWith("http") ? { result: { url: item.linkId } } : await getJSON(`/ajax/server?get=${encodeURIComponent(item.linkId)}`, { "X-Requested-With": "XMLHttpRequest" }).catch(() => null);
-    const embedUrl = resolved?.result?.url; if (!embedUrl) continue;
+    if (serverSeen.has(item.name)) continue;
+    serverSeen.add(item.name);
+    dedupedServers.push(item);
+    if (!ctx.fast && dedupedServers.length >= 5) break;
+  }
+
+  async function resolveServerItem(item) {
+    const resolved = item.linkId.startsWith("http")
+      ? { result: { url: item.linkId } }
+      : await getJSON(`/ajax/server?get=${encodeURIComponent(item.linkId)}`, { "X-Requested-With": "XMLHttpRequest" }, { signal: ctx.signal }).catch(() => null);
+    const embedUrl = resolved?.result?.url;
+    if (!embedUrl) return null;
     let serverIntro = { start: 0, end: 0 }, serverOutro = { start: 0, end: 0 };
     if (resolved?.result?.skip_data?.intro?.length === 2) { const [s, e] = resolved.result.skip_data.intro; if (s || e) serverIntro = { start: Number(s) || 0, end: Number(e) || 0 }; }
     if (resolved?.result?.skip_data?.outro?.length === 2) { const [s, e] = resolved.result.skip_data.outro; if (s || e) serverOutro = { start: Number(s) || 0, end: Number(e) || 0 }; }
     let hlsUrl = null;
     if (embedUrl.includes("#aHR0c")) { const b64 = embedUrl.split("#")[1]; try { const d = atob(b64); if (d.includes(".m3u8")) hlsUrl = d; } catch {} }
-    const extracted = ctx.fast && hlsUrl ? null : await extractEmbedSource(embedUrl);
+    const extracted = ctx.fast && hlsUrl ? null : await extractEmbedSource(embedUrl, ctx.signal);
     const itemSubs = [];
 
-    // Process tracks and skip times from extracted data regardless of enc vs sources.file
     if (extracted?.data) {
       for (const t of extracted.data.tracks ?? []) {
-        if (t?.file) allowMediaUrl(t.file);
-        const mapped = mapTrack(t, item.name);
-        itemSubs.push(mapped);
-        if (!subSeen.has(mapped.url)) { subSeen.add(mapped.url); subtitles.push(mapped); }
+        const subUrl = t?.file || t?.url;
+        if (!subUrl || t.kind === "thumbnails" || t.kind === "chapters" || /thumbnails\.vtt(\?|$)/i.test(subUrl)) continue;
+        allowMediaUrl(subUrl);
+        itemSubs.push(mapTrack(t, item.name));
       }
       if (extracted.data.intro?.start || extracted.data.intro?.end) serverIntro = { start: Number(extracted.data.intro.start) || 0, end: Number(extracted.data.intro.end) || 0 };
       if (extracted.data.outro?.start || extracted.data.outro?.end) serverOutro = { start: Number(extracted.data.outro.start) || 0, end: Number(extracted.data.outro.end) || 0 };
-
-      // Handle encrypted sources (enc field) — AES-256-CBC decryption
       if (extracted.data.enc) {
         try {
           const decrypted = await decryptEnc(extracted.data.enc);
           if (decrypted?.file) hlsUrl = decrypted.file;
         } catch { /* decryption failed, fall through */ }
       }
-      // Fallback: plain sources.file
-      if (!hlsUrl && extracted.data.sources?.file) {
-        hlsUrl = extracted.data.sources.file;
-      }
+      if (!hlsUrl && extracted.data.sources?.file) hlsUrl = extracted.data.sources.file;
     }
 
     if (hlsUrl) {
       allowMediaUrl(hlsUrl);
-      const obj = { url: hlsUrl, type: "hls", server: item.name, embedUrl, referer: extracted?.origin ? `${extracted.origin}/` : `${new URL(embedUrl).origin}/`, subtitles: itemSubs, priority: 5, isActive: streams.length === 0 };
-      if (serverIntro.start || serverIntro.end) obj.intro = serverIntro;
-      if (serverOutro.start || serverOutro.end) obj.outro = serverOutro;
-      streams.push(obj); if (ctx.fast) break;
-    } else {
-      const obj = { url: embedUrl, type: "embed", server: item.name, referer: `${new URL(embedUrl).origin}/`, priority: 4, isActive: streams.length === 0 };
-      if (serverIntro.start || serverIntro.end) obj.intro = serverIntro;
-      if (serverOutro.start || serverOutro.end) obj.outro = serverOutro;
-      streams.push(obj);
+      const stream = { url: hlsUrl, type: "hls", server: item.name, embedUrl, referer: extracted?.origin ? `${extracted.origin}/` : `${new URL(embedUrl).origin}/`, subtitles: itemSubs, priority: 5 };
+      if (serverIntro.start || serverIntro.end) stream.intro = serverIntro;
+      if (serverOutro.start || serverOutro.end) stream.outro = serverOutro;
+      return { stream, itemSubs, isNative: true };
+    }
+    const stream = { url: embedUrl, type: "embed", server: item.name, referer: `${new URL(embedUrl).origin}/`, priority: 4 };
+    if (serverIntro.start || serverIntro.end) stream.intro = serverIntro;
+    if (serverOutro.start || serverOutro.end) stream.outro = serverOutro;
+    return { stream, itemSubs, isNative: false };
+  }
+
+  const streams = [], subtitles = [], downloads = [];
+  const subSeen = new Set(), dlSeen = new Set();
+
+  if (ctx.fast) {
+    for (const item of dedupedServers) {
+      const res = await resolveServerItem(item);
+      if (!res) continue;
+      for (const s of res.itemSubs) if (s.url && !subSeen.has(s.url)) { subSeen.add(s.url); subtitles.push(s); }
+      streams.push({ ...res.stream, isActive: streams.length === 0 });
+      if (res.isNative) break;
+    }
+  } else {
+    const resolved = await Promise.allSettled(dedupedServers.map(resolveServerItem));
+    for (const r of resolved) {
+      if (r.status !== "fulfilled" || !r.value) continue;
+      const res = r.value;
+      for (const s of res.itemSubs) if (s.url && !subSeen.has(s.url)) { subSeen.add(s.url); subtitles.push(s); }
+      streams.push({ ...res.stream, isActive: streams.length === 0 });
     }
   }
-  for (const dl of ctx.fast ? [] : downloadItems) {
+
+  for (const dl of (ctx.fast || ctx.skipDownloads) ? [] : downloadItems) {
     let dlUrl = dl.url;
     if (!dlUrl && dl.linkId) { const r = await getJSON(`/ajax/server?get=${encodeURIComponent(dl.linkId)}`, { "X-Requested-With": "XMLHttpRequest" }).catch(() => null); dlUrl = r?.result?.url; }
     if (dlUrl && !dlSeen.has(dlUrl)) { dlSeen.add(dlUrl); downloads.push({ url: dlUrl, label: dl.name }); }
@@ -299,9 +329,13 @@ export default {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,OPTIONS", "Access-Control-Allow-Headers": "*" } });
     try {
       let m = path.match(/^\/watch\/anikoto\/(\d+)\/(sub|dub)\/anikoto-(\d+)\/?$/);
-      if (m) return await handleWatch(m[1], m[2], parseInt(m[3]), { fast: url.searchParams.get('fast') === 'true' });
+      if (m) return await handleWatch(m[1], m[2], parseInt(m[3]), {
+        fast: url.searchParams.get('fast') === 'true',
+        skipDownloads: url.searchParams.get('noDownloads') === '1',
+        signal: request.signal,
+      });
       m = path.match(/^\/episodes\/anikoto\/(\d+)\/?$/);
-      if (m) return jsonResponse(await getEpisodes(parseInt(m[1])));
+      if (m) return jsonResponse(await getEpisodes(parseInt(m[1]), { signal: request.signal }));
       return jsonResponse({ error: "Not found" }, 404);
     } catch { return jsonResponse({ error: 'Provider request failed' }, 502); }
   }
